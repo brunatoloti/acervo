@@ -11,6 +11,7 @@ Uma coleção pessoal em Streamlit para organizar, em uma única biblioteca, mú
 - capas ao lado do álbum ou incorporadas no arquivo de áudio;
 - navegação por álbuns, busca, favoritos, fila e player de música;
 - tela inicial com estatísticas e álbuns recentes;
+- painel de audição com minutos por dia e rankings de músicas, artistas e álbuns;
 - página de login com usuário ou e-mail e sessão persistida por cookie;
 - sincronização pelo mesmo `st.connection("gsheets")` usado no reading-dashboard;
 - favoritos separados por usuário.
@@ -36,7 +37,7 @@ O endereço padrão é `http://localhost:8501`.
 4. Copie o ID que fica entre `/d/` e `/edit` na URL da planilha.
 5. No arquivo `.streamlit/secrets.toml`, configure a conexão.
 
-O app usa `st.connection("gsheets", type=GSheetsConnection)`. As abas `musicas`, `configuracoes`, `favoritos` e `progresso` são criadas quando recebem os primeiros dados.
+O app usa `st.connection("gsheets", type=GSheetsConnection)`. As abas `musicas`, `configuracoes`, `favoritos`, `progresso` e `historico` são criadas quando recebem os primeiros dados. O histórico é agregado por usuário, dia e faixa.
 
 ## Conectar a pasta de músicas do Google Drive
 

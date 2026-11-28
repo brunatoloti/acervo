@@ -18,11 +18,16 @@ PROGRESS_HEADERS = [
     "owner_id", "item_id", "position_seconds", "duration_seconds",
     "completed", "updated_at",
 ]
+HISTORY_HEADERS = [
+    "owner_id", "date", "item_id", "seconds", "play_count",
+    "completed_count", "updated_at",
+]
 WORKSHEETS = {
     "musicas": TRACK_HEADERS,
     "configuracoes": SETTING_HEADERS,
     "favoritos": FAVORITE_HEADERS,
     "progresso": PROGRESS_HEADERS,
+    "historico": HISTORY_HEADERS,
 }
 
 
@@ -117,6 +122,80 @@ class GoogleSheetsStore:
             if row.get("item_id")
             and str(row.get("owner_id", "")).strip().lower() == self.owner_id
         }
+
+    def listening_history_rows(self) -> list[dict[str, Any]]:
+        """Lê o histórico completo uma vez para permitir atualizações em cache."""
+        return self._records("historico")
+
+    def listening_history(
+        self, rows: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in (rows if rows is not None else self.listening_history_rows())
+            if str(row.get("owner_id", "")).strip().lower() == self.owner_id
+        ]
+
+    def save_listening_history(self, rows: list[dict[str, Any]]) -> None:
+        self._replace("historico", rows)
+
+    def record_listening(
+        self,
+        item_id: str,
+        date: str,
+        seconds: float = 0,
+        play_count: int = 0,
+        completed_count: int = 0,
+        rows: list[dict[str, Any]] | None = None,
+        persist: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Acumula audição por usuário, dia e faixa."""
+        listened_seconds = max(0.0, min(float(seconds), 120.0))
+        plays = max(0, min(int(play_count), 1))
+        completions = max(0, min(int(completed_count), 1))
+        if listened_seconds <= 0 and plays <= 0 and completions <= 0:
+            return list(rows or [])
+
+        working_rows = [
+            dict(row)
+            for row in (
+                rows if rows is not None else self.listening_history_rows()
+            )
+        ]
+        current = next(
+            (
+                row
+                for row in working_rows
+                if str(row.get("owner_id", "")).strip().lower()
+                == self.owner_id
+                and str(row.get("date", "")) == date
+                and str(row.get("item_id", "")) == str(item_id)
+            ),
+            None,
+        )
+
+        def number(value: Any) -> float:
+            try:
+                return float(value or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        payload = {
+            "owner_id": self.owner_id,
+            "date": date,
+            "item_id": str(item_id),
+            "seconds": round(number((current or {}).get("seconds")) + listened_seconds, 2),
+            "play_count": int(number((current or {}).get("play_count"))) + plays,
+            "completed_count": int(number((current or {}).get("completed_count"))) + completions,
+            "updated_at": _now(),
+        }
+        if current is None:
+            working_rows.append(payload)
+        else:
+            current.update(payload)
+        if persist:
+            self.save_listening_history(working_rows)
+        return working_rows
 
     def sync_catalog(
         self,

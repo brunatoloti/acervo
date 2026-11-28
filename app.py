@@ -5,11 +5,15 @@ import hashlib
 import html
 import json
 import mimetypes
+import time
 from collections import defaultdict
 from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
+import pandas as pd
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
 
@@ -30,6 +34,7 @@ from auth import require_login
 
 APP_ROOT = Path(__file__).parent
 CACHE_DIR = APP_ROOT / ".acervo_cache"
+APP_TIMEZONE = ZoneInfo("America/Sao_Paulo")
 AUDIO_MIME = {
     ".mp3": "audio/mpeg",
     ".flac": "audio/flac",
@@ -54,10 +59,72 @@ export default function(component) {
   let persist = null;
   let ended = null;
   let restore = null;
+  let playing = null;
+  let trackListening = null;
+  let pauseListening = null;
+  let heartbeat = null;
+  let lastMediaTime = null;
   let keyboardShortcut = null;
   const controllerId = Symbol('acervo-media-controller');
+  window.__acervoListeningController = controllerId;
+  const ownsListening = () => window.__acervoListeningController === controllerId;
   const mediaActions = ['play', 'pause', 'previoustrack', 'nexttrack'];
   const storageKey = `acervo-audio-position:${data.trackId}`;
+  const listeningKey = `acervo-listened:${data.trackId}:${data.playbackSession}`;
+  const playKey = `acervo-play-pending:${data.trackId}:${data.playbackSession}`;
+  const countedKey = `acervo-play-counted:${data.trackId}:${data.playbackSession}`;
+  const localDate = () => {
+    const now = new Date();
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  };
+  const reportListening = (completed = false) => {
+    if (!ownsListening()) return;
+    const seconds = Number(sessionStorage.getItem(listeningKey) || 0);
+    const playCount = Number(sessionStorage.getItem(playKey) || 0);
+    if (seconds < .5 && playCount < 1 && !completed) return;
+    sessionStorage.setItem(listeningKey, '0');
+    sessionStorage.setItem(playKey, '0');
+    setStateValue('listening', {
+      trackId: data.trackId,
+      date: localDate(),
+      seconds: Math.max(0, Math.min(seconds, 120)),
+      playCount: playCount > 0 ? 1 : 0,
+      completedCount: completed ? 1 : 0,
+      token: `${Date.now()}-${Math.random()}`
+    });
+  };
+  const flushOrphanedListening = () => {
+    if (!ownsListening()) return;
+    const prefix = 'acervo-listened:';
+    const keys = Array.from(
+      { length: sessionStorage.length },
+      (_, index) => sessionStorage.key(index)
+    ).filter((key) => key && key.startsWith(prefix) && key !== listeningKey);
+    for (const key of keys) {
+      const identity = key.slice(prefix.length);
+      const separator = identity.lastIndexOf(':');
+      if (separator < 1) continue;
+      const trackId = identity.slice(0, separator);
+      const playStorageKey = `acervo-play-pending:${identity}`;
+      const countedStorageKey = `acervo-play-counted:${identity}`;
+      const seconds = Number(sessionStorage.getItem(key) || 0);
+      const playCount = Number(sessionStorage.getItem(playStorageKey) || 0);
+      sessionStorage.removeItem(key);
+      sessionStorage.removeItem(playStorageKey);
+      sessionStorage.removeItem(countedStorageKey);
+      if (seconds < .5 && playCount < 1) continue;
+      setStateValue('listening', {
+        trackId,
+        date: localDate(),
+        seconds: Math.max(0, Math.min(seconds, 120)),
+        playCount: playCount > 0 ? 1 : 0,
+        completedCount: 0,
+        token: `${Date.now()}-${Math.random()}`
+      });
+      return;
+    }
+  };
   const sendAction = (action) => setStateValue('action', {
     action,
     token: `${Date.now()}-${Math.random()}`
@@ -112,6 +179,7 @@ export default function(component) {
     setMediaAction('nexttrack', data.hasNext ? () => sendAction('next') : null);
   };
   const applyCommand = () => {
+    if (!ownsListening()) return;
     const players = document.querySelectorAll('audio');
     player = players.length ? players[players.length - 1] : null;
     if (!player && attempts++ < 20) {
@@ -126,8 +194,41 @@ export default function(component) {
         sessionStorage.setItem(storageKey, String(player.currentTime));
       }
     };
+    playing = () => {
+      if (!ownsListening()) return;
+      lastMediaTime = Number(player.currentTime || 0);
+      if (sessionStorage.getItem(countedKey) !== '1') {
+        if (sessionStorage.getItem(listeningKey) === null) {
+          sessionStorage.setItem(listeningKey, '0');
+        }
+        sessionStorage.setItem(countedKey, '1');
+        sessionStorage.setItem(playKey, '1');
+      }
+    };
+    trackListening = () => {
+      if (!ownsListening()) return;
+      const current = Number(player.currentTime || 0);
+      if (lastMediaTime !== null) {
+        const delta = current - lastMediaTime;
+        if (delta > 0 && delta < 5 && !player.paused) {
+          const pending = Number(sessionStorage.getItem(listeningKey) || 0);
+          sessionStorage.setItem(listeningKey, String(pending + delta));
+        }
+      }
+      lastMediaTime = current;
+    };
+    pauseListening = () => {
+      if (!ownsListening()) return;
+      trackListening();
+      lastMediaTime = null;
+      if (!player.ended) reportListening(false);
+    };
     ended = () => {
+      if (!ownsListening()) return;
       sessionStorage.setItem(storageKey, '0');
+      trackListening();
+      lastMediaTime = null;
+      reportListening(true);
       if (data.hasNext) sendAction('next');
     };
     restore = () => {
@@ -145,15 +246,23 @@ export default function(component) {
     };
     player.addEventListener('timeupdate', persist);
     player.addEventListener('pause', persist);
+    player.addEventListener('playing', playing);
+    player.addEventListener('timeupdate', trackListening);
+    player.addEventListener('pause', pauseListening);
     player.addEventListener('ended', ended);
+    heartbeat = window.setInterval(() => reportListening(false), 30000);
     if (player.readyState >= 1) restore();
     else player.addEventListener('loadedmetadata', restore, { once: true });
     configureKeyboardShortcuts();
     configureMediaSession();
   };
+  flushOrphanedListening();
   applyCommand();
   return () => {
     cancelled = true;
+    if (window.__acervoListeningController === controllerId) {
+      delete window.__acervoListeningController;
+    }
     if ('mediaSession' in navigator && window.__acervoMediaController === controllerId) {
       mediaActions.forEach((action) => setMediaAction(action, null));
       navigator.mediaSession.metadata = null;
@@ -163,12 +272,16 @@ export default function(component) {
     if (keyboardShortcut) {
       window.removeEventListener('keydown', keyboardShortcut);
     }
+    if (heartbeat) window.clearInterval(heartbeat);
     if (!player) return;
     if (persist) {
       persist();
       player.removeEventListener('timeupdate', persist);
       player.removeEventListener('pause', persist);
     }
+    if (playing) player.removeEventListener('playing', playing);
+    if (trackListening) player.removeEventListener('timeupdate', trackListening);
+    if (pauseListening) player.removeEventListener('pause', pauseListening);
     if (ended) player.removeEventListener('ended', ended);
     if (restore) player.removeEventListener('loadedmetadata', restore);
   };
@@ -408,6 +521,109 @@ def load_favorites(store: GoogleSheetsStore) -> None:
         st.session_state.favorites_owner = store.owner_id
 
 
+def _quota_limited(exc: Exception) -> bool:
+    message = str(exc).upper()
+    return any(
+        marker in message
+        for marker in ("RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "'CODE': 429")
+    )
+
+
+def _prepare_listening_cache(store: GoogleSheetsStore) -> None:
+    if st.session_state.get("listening_cache_owner") == store.owner_id:
+        return
+    for key in (
+        "listening_cache_rows",
+        "listening_cache_dirty",
+        "listening_cache_retry_at",
+        "listening_cache_error",
+        "listening_pending_events",
+    ):
+        st.session_state.pop(key, None)
+    st.session_state.listening_cache_owner = store.owner_id
+
+
+def _ensure_listening_cache(store: GoogleSheetsStore) -> bool:
+    _prepare_listening_cache(store)
+    if "listening_cache_rows" in st.session_state:
+        return True
+    if time.time() < st.session_state.get("listening_cache_retry_at", 0):
+        return False
+    try:
+        st.session_state.listening_cache_rows = store.listening_history_rows()
+        st.session_state.listening_cache_error = ""
+        return True
+    except Exception as exc:
+        st.session_state.listening_cache_retry_at = time.time() + 65
+        st.session_state.listening_cache_error = str(exc)
+        return False
+
+
+def _merge_pending_listening(store: GoogleSheetsStore) -> None:
+    pending = st.session_state.get("listening_pending_events", [])
+    if not pending:
+        return
+    rows = st.session_state.listening_cache_rows
+    for event in pending:
+        rows = store.record_listening(
+            **event,
+            rows=rows,
+            persist=False,
+        )
+    st.session_state.listening_cache_rows = rows
+    st.session_state.listening_pending_events = []
+    st.session_state.listening_cache_dirty = True
+
+
+def _flush_listening_cache(store: GoogleSheetsStore) -> str:
+    if not st.session_state.get("listening_cache_dirty"):
+        return ""
+    if time.time() < st.session_state.get("listening_cache_retry_at", 0):
+        return ""
+    try:
+        store.save_listening_history(st.session_state.listening_cache_rows)
+        st.session_state.listening_cache_dirty = False
+        st.session_state.listening_cache_error = ""
+        return ""
+    except Exception as exc:
+        st.session_state.listening_cache_retry_at = time.time() + 65
+        st.session_state.listening_cache_error = str(exc)
+        return "" if _quota_limited(exc) else str(exc)
+
+
+def record_listening_event(
+    store: GoogleSheetsStore,
+    item_id: str,
+    listened_date: str,
+    seconds: float,
+    play_count: int,
+    completed_count: int,
+) -> str:
+    _prepare_listening_cache(store)
+    event = {
+        "item_id": item_id,
+        "date": listened_date,
+        "seconds": seconds,
+        "play_count": play_count,
+        "completed_count": completed_count,
+    }
+    st.session_state.setdefault("listening_pending_events", []).append(event)
+    if not _ensure_listening_cache(store):
+        return ""
+    _merge_pending_listening(store)
+    return _flush_listening_cache(store)
+
+
+def cached_listening_history(
+    store: GoogleSheetsStore,
+) -> list[dict[str, Any]] | None:
+    if not _ensure_listening_cache(store):
+        return None
+    _merge_pending_listening(store)
+    _flush_listening_cache(store)
+    return store.listening_history(st.session_state.listening_cache_rows)
+
+
 def refresh_catalog(
     store: GoogleSheetsStore,
     progress: Any,
@@ -597,6 +813,7 @@ def play_track(track: dict[str, Any], queue: list[dict[str, Any]]) -> None:
     st.session_state.playback_paused = False
     st.session_state.audio_reset = True
     st.session_state.audio_command_nonce = st.session_state.get("audio_command_nonce", 0) + 1
+    st.session_state.playback_session = str(time.time_ns())
     st.rerun()
 
 
@@ -747,6 +964,218 @@ def render_home() -> None:
             with column:
                 clickable_album_card(album, navigate_to_music=True)
 
+
+def listening_time_label(seconds: float) -> str:
+    minutes = max(0, int(round(seconds / 60)))
+    hours, remaining_minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} h {remaining_minutes:02d} min"
+    return f"{remaining_minutes} min"
+
+
+def render_metrics(store: GoogleSheetsStore) -> None:
+    st.markdown('<div class="eyebrow">Seus hábitos</div>', unsafe_allow_html=True)
+    st.title("Estatísticas")
+    st.caption("O tempo é contabilizado enquanto o player do Acervo está tocando.")
+
+    history = cached_listening_history(store)
+    if history is None:
+        st.info(
+            "O Google Sheets atingiu o limite temporário de requisições. "
+            "As novas audições estão na fila e a sincronização será tentada "
+            "novamente em cerca de um minuto."
+        )
+        return
+    if not history:
+        st.info(
+            "Ainda não há audições registradas. Toque uma música e volte "
+            "aqui para acompanhar suas estatísticas."
+        )
+        return
+
+    period_options = {
+        "Últimos 7 dias": 7,
+        "Últimos 30 dias": 30,
+        "Últimos 90 dias": 90,
+        "Todo o período": None,
+    }
+    selected_period = st.selectbox(
+        "Período",
+        period_options,
+        index=1,
+        label_visibility="collapsed",
+    )
+    period_days = period_options[selected_period]
+
+    frame = pd.DataFrame(history)
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.date
+    for column in ("seconds", "play_count", "completed_count"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").fillna(0)
+    frame = frame.dropna(subset=["date"])
+    today = datetime.now(APP_TIMEZONE).date()
+    if period_days is not None:
+        first_day = today - timedelta(days=period_days - 1)
+        frame = frame[(frame["date"] >= first_day) & (frame["date"] <= today)]
+        calendar_days = period_days
+    elif not frame.empty:
+        first_day = min(frame["date"])
+        calendar_days = max((today - first_day).days + 1, 1)
+    else:
+        first_day = today
+        calendar_days = 1
+
+    if frame.empty:
+        st.info(f"Nenhuma audição em {selected_period.lower()}.")
+        return
+
+    # Mantém o nome no histórico mesmo se a faixa não estiver mais disponível.
+    track_lookup = {
+        str(track["id"]): track for track in st.session_state.get("tracks", [])
+    }
+    frame["title"] = frame["item_id"].map(
+        lambda item_id: str(
+            track_lookup.get(str(item_id), {}).get("title") or "Faixa indisponível"
+        )
+    )
+    frame["artist"] = frame["item_id"].map(
+        lambda item_id: str(
+            track_lookup.get(str(item_id), {}).get("artist")
+            or track_lookup.get(str(item_id), {}).get("album_artist")
+            or "Artista desconhecido"
+        )
+    )
+    frame["album"] = frame["item_id"].map(
+        lambda item_id: str(
+            track_lookup.get(str(item_id), {}).get("album") or "Sem álbum"
+        )
+    )
+    frame["track_duration"] = frame["item_id"].map(
+        lambda item_id: pd.to_numeric(
+            track_lookup.get(str(item_id), {}).get("duration_seconds"),
+            errors="coerce",
+        )
+    ).fillna(0)
+    reproduction_slots = (
+        frame[["play_count", "completed_count"]].max(axis=1).clip(lower=1)
+    )
+    maximum_seconds = frame["track_duration"] * reproduction_slots
+    inflated = (
+        (frame["track_duration"] > 0)
+        & (frame["seconds"] > maximum_seconds + 5)
+    )
+    corrected_records = int(inflated.sum())
+    frame.loc[inflated, "seconds"] = maximum_seconds[inflated]
+    frame["minutes"] = frame["seconds"] / 60
+
+    if corrected_records:
+        st.caption(
+            f"{corrected_records} registro(s) antigo(s) com tempo acima da "
+            "duração possível foram ajustados neste painel."
+        )
+
+    total_seconds = float(frame["seconds"].sum())
+    total_plays = int(frame["play_count"].sum())
+    distinct_tracks = int(frame.loc[frame["seconds"] > 0, "item_id"].nunique())
+    metrics = st.columns(4)
+    metrics[0].metric("Tempo ouvido", listening_time_label(total_seconds))
+    metrics[1].metric("Reproduções", total_plays)
+    metrics[2].metric("Músicas diferentes", distinct_tracks)
+    metrics[3].metric("Média por dia", f"{total_seconds / 60 / calendar_days:.1f} min")
+
+    artists = (
+        frame.groupby("artist", as_index=False)
+        .agg(minutes=("minutes", "sum"), plays=("play_count", "sum"))
+        .sort_values(["minutes", "plays"], ascending=False)
+    )
+    tracks = (
+        frame.groupby(["item_id", "title", "artist"], as_index=False)
+        .agg(minutes=("minutes", "sum"), plays=("play_count", "sum"))
+        .sort_values(["minutes", "plays"], ascending=False)
+    )
+    top_artist = artists.iloc[0]
+    top_track = tracks.iloc[0]
+    highlights = st.columns(2)
+    highlights[0].metric(
+        "Artista/banda mais ouvido",
+        str(top_artist["artist"]),
+        listening_time_label(float(top_artist["minutes"]) * 60),
+        delta_color="off",
+    )
+    highlights[1].metric(
+        "Música mais ouvida",
+        str(top_track["title"]),
+        f"{top_track['artist']} · {listening_time_label(float(top_track['minutes']) * 60)}",
+        delta_color="off",
+    )
+
+    st.markdown("### Minutos por dia")
+    daily = frame.groupby("date", as_index=False)["minutes"].sum()
+    complete_dates = pd.DataFrame(
+        {"date": pd.date_range(first_day, today, freq="D").date}
+    )
+    daily = complete_dates.merge(daily, on="date", how="left").fillna({"minutes": 0})
+    daily["minutes"] = daily["minutes"].round(1)
+    st.bar_chart(
+        daily,
+        x="date",
+        y="minutes",
+        color="#a855f7",
+        x_label="Dia",
+        y_label="Minutos",
+        use_container_width=True,
+    )
+
+    artist_column, album_column = st.columns(2)
+    with artist_column:
+        st.markdown("### Artistas mais ouvidos")
+        top_artists = artists.head(10).sort_values("minutes")
+        st.bar_chart(
+            top_artists,
+            x="artist",
+            y="minutes",
+            color="#a855f7",
+            horizontal=True,
+            x_label="Minutos",
+            y_label="Artista",
+            use_container_width=True,
+        )
+    with album_column:
+        st.markdown("### Álbuns mais ouvidos")
+        albums = (
+            frame.groupby("album", as_index=False)["minutes"]
+            .sum()
+            .nlargest(10, "minutes")
+            .sort_values("minutes")
+        )
+        st.bar_chart(
+            albums,
+            x="album",
+            y="minutes",
+            color="#7c3aed",
+            horizontal=True,
+            x_label="Minutos",
+            y_label="Álbum",
+            use_container_width=True,
+        )
+
+    st.markdown("### Músicas mais ouvidas")
+    ranking = tracks.head(10).copy()
+    ranking.insert(0, "#", range(1, len(ranking) + 1))
+    ranking["minutes"] = ranking["minutes"].round(1)
+    ranking["plays"] = ranking["plays"].astype(int)
+    st.dataframe(
+        ranking[["#", "title", "artist", "minutes", "plays"]],
+        column_config={
+            "#": st.column_config.NumberColumn("#", format="%d"),
+            "title": "Música",
+            "artist": "Artista/banda",
+            "minutes": st.column_config.NumberColumn("Minutos", format="%.1f"),
+            "plays": st.column_config.NumberColumn("Reproduções", format="%d"),
+        },
+        hide_index=True,
+        use_container_width=True,
+    )
+
 def scan_progress() -> tuple[Any, Any]:
     bar = st.progress(0.0)
     status = st.empty()
@@ -848,10 +1277,11 @@ def skip_queue_track(
     st.session_state.audio_command_nonce = (
         st.session_state.get("audio_command_nonce", 0) + 1
     )
+    st.session_state.playback_session = str(time.time_ns())
     st.rerun()
 
 
-def render_player() -> None:
+def render_player(store: GoogleSheetsStore) -> None:
     track_id = st.session_state.get("current_track_id")
     if not track_id:
         return
@@ -941,11 +1371,44 @@ def render_player() -> None:
                             "hasNext": current_index < len(queue_ids) - 1,
                             "reset": bool(st.session_state.get("audio_reset", False)),
                             "token": st.session_state.get("audio_command_nonce", 0),
+                            "playbackSession": st.session_state.get("playback_session", 0),
                         },
-                        default={"action": None},
+                        default={"action": None, "listening": None},
                         on_action_change=lambda: None,
+                        on_listening_change=lambda: None,
                     )
                     st.session_state.audio_reset = False
+                    listening = getattr(controller_result, "listening", None)
+                    if hasattr(listening, "get") and listening.get("token"):
+                        listening_token = str(listening["token"])
+                        if st.session_state.get("listening_token") != listening_token:
+                            try:
+                                listened_date = date.fromisoformat(
+                                    str(listening.get("date") or "")
+                                ).isoformat()
+                                listened_track_id = str(
+                                    listening.get("trackId") or track_id
+                                )
+                                if listened_track_id in tracks:
+                                    sync_error = record_listening_event(
+                                        store,
+                                        item_id=listened_track_id,
+                                        listened_date=listened_date,
+                                        seconds=float(listening.get("seconds") or 0),
+                                        play_count=int(listening.get("playCount") or 0),
+                                        completed_count=int(
+                                            listening.get("completedCount") or 0
+                                        ),
+                                    )
+                                    if sync_error:
+                                        st.warning(
+                                            "A audição ficou na fila, mas ainda não "
+                                            f"foi sincronizada: {sync_error}"
+                                        )
+                            except Exception as exc:
+                                st.warning(f"Não foi possível registrar esta audição: {exc}")
+                            finally:
+                                st.session_state.listening_token = listening_token
                     media_action = getattr(controller_result, "action", None)
                     if hasattr(media_action, "get") and media_action.get("token"):
                         action_token = str(media_action["token"])
@@ -985,6 +1448,12 @@ music_page = st.Page(
     icon=":material/library_music:",
     url_path="musicas",
 )
+metrics_page = st.Page(
+    lambda: render_metrics(store),
+    title="Estatísticas",
+    icon=":material/bar_chart:",
+    url_path="estatisticas",
+)
 settings_page = st.Page(
     lambda: render_settings(store, authenticator),
     title="Configurações",
@@ -992,17 +1461,18 @@ settings_page = st.Page(
     url_path="configuracoes",
 )
 navigation = st.navigation(
-    [home_page, music_page, settings_page], position="hidden"
+    [home_page, music_page, metrics_page, settings_page], position="hidden"
 )
 sidebar_header(display_name)
 sidebar_navigation(
     [
         (home_page, "Início", ":material/home:"),
         (music_page, "Músicas", ":material/library_music:"),
+        (metrics_page, "Estatísticas", ":material/bar_chart:"),
         (settings_page, "Configurações", ":material/settings:"),
     ]
 )
 sidebar_footer(store)
 navigation.run()
-render_player()
+render_player(store)
 
