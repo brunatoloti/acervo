@@ -382,8 +382,8 @@ def inject_theme() -> None:
         .placeholder { align-items: center; background: linear-gradient(135deg, #333, #151515); border-radius: 8px; color: #777; display: flex; font-size: 3rem; justify-content: center; min-height: 180px; }
         [data-testid="stMetric"] { background: rgba(24,24,24,.82); border: 1px solid #2b2b2b; border-radius: 12px; padding: 1rem; }
         .track-row { border-bottom: 1px solid #252525; padding: .15rem 0; }
-        [class*="st-key-playing_track_"] { background: rgba(168,85,247,.09); border: 1px solid rgba(168,85,247,.2); border-radius: 10px; padding: .35rem .55rem; }
-        [class*="st-key-paused_track_"] { background: rgba(255,255,255,.045); border: 1px solid #343434; border-radius: 10px; padding: .35rem .55rem; }
+        [class*="st-key-playing_track_"], [class*="st-key-favorite_playing_"] { background: rgba(168,85,247,.09); border: 1px solid rgba(168,85,247,.2); border-radius: 10px; padding: .35rem .55rem; }
+        [class*="st-key-paused_track_"], [class*="st-key-favorite_paused_"] { background: rgba(255,255,255,.045); border: 1px solid #343434; border-radius: 10px; padding: .35rem .55rem; }
         .track-title { font-size: .96rem; font-weight: 750; }
         .track-title.playing { color: var(--acervo-purple); }
         .track-title.paused { color: #d5d5d5; }
@@ -941,6 +941,168 @@ def render_music(store: GoogleSheetsStore) -> None:
                 clickable_album_card(album_item)
 
 
+def render_favorites(store: GoogleSheetsStore) -> None:
+    load_favorites(store)
+    favorite_ids = {
+        item_id
+        for kind, item_id in st.session_state.favorites
+        if kind == "track"
+    }
+    st.markdown('<div class="eyebrow">Sua seleção</div>', unsafe_allow_html=True)
+    st.title("Favoritos")
+    if not favorite_ids:
+        st.info(
+            "Você ainda não favoritou nenhuma música. Use o coração ao lado "
+            "das faixas para adicioná-las aqui."
+        )
+        return
+    tracks = [
+        track
+        for track in library_tracks()
+        if str(track.get("id")) in favorite_ids
+    ]
+    if not tracks:
+        st.warning(
+            "Suas músicas favoritas não estão disponíveis no acervo atual. "
+            "Atualize os dados ou confira as pastas configuradas."
+        )
+        return
+
+    search_column, sort_column = st.columns([3, 1])
+    query = search_column.text_input(
+        "Buscar nos favoritos",
+        placeholder="Artista, álbum ou faixa…",
+        label_visibility="collapsed",
+    )
+    sort = sort_column.selectbox(
+        "Ordenar favoritos",
+        ["Artista", "Música", "Álbum"],
+        label_visibility="collapsed",
+    )
+    query_lower = query.casefold().strip()
+    if query_lower:
+        tracks = [
+            track
+            for track in tracks
+            if query_lower
+            in " ".join(
+                str(track.get(field) or "")
+                for field in ("title", "artist", "album", "album_artist")
+            ).casefold()
+        ]
+
+    if sort == "Música":
+        tracks.sort(key=lambda track: str(track.get("title") or "").casefold())
+    elif sort == "Álbum":
+        tracks.sort(
+            key=lambda track: (
+                str(track.get("album") or "").casefold(),
+                int(float(track.get("disc_number") or 1)),
+                int(float(track.get("track_number") or 0)),
+            )
+        )
+    else:
+        tracks.sort(
+            key=lambda track: (
+                str(
+                    track.get("album_artist")
+                    or track.get("artist")
+                    or ""
+                ).casefold(),
+                str(track.get("album") or "").casefold(),
+                int(float(track.get("disc_number") or 1)),
+                int(float(track.get("track_number") or 0)),
+            )
+        )
+
+    if not tracks:
+        st.info("Nenhuma música favorita corresponde à busca.")
+        return
+
+    action_column, summary_column = st.columns([1, 4], vertical_alignment="center")
+    if action_column.button(
+        "▶ Tocar todas",
+        type="primary",
+        use_container_width=True,
+    ):
+        play_track(tracks[0], tracks)
+    total_duration = sum(float(track.get("duration_seconds") or 0) for track in tracks)
+    summary_column.caption(
+        f"{len(tracks)} música(s) · {duration_label(total_duration)}"
+    )
+
+    st.markdown("### Músicas")
+    for track in tracks:
+        track_id = str(track["id"])
+        is_current = str(st.session_state.get("current_track_id", "")) == track_id
+        is_paused = is_current and bool(
+            st.session_state.get("playback_paused", False)
+        )
+        is_playing = is_current and not is_paused
+        if is_playing:
+            row_key = f"favorite_playing_{track_id}"
+        elif is_paused:
+            row_key = f"favorite_paused_{track_id}"
+        else:
+            row_key = f"favorite_{track_id}"
+        with st.container(key=row_key):
+            columns = st.columns(
+                [0.7, 4.2, 2.5, 1, 0.7],
+                vertical_alignment="center",
+            )
+            if columns[0].button(
+                "⏸" if is_playing else "▶",
+                key=f"favorite_play_{track_id}",
+                help=(
+                    "Pausar faixa"
+                    if is_playing
+                    else "Continuar faixa" if is_paused else "Tocar faixa"
+                ),
+                use_container_width=True,
+            ):
+                if is_current:
+                    st.session_state.playback_paused = not is_paused
+                    st.session_state.audio_command_nonce = (
+                        st.session_state.get("audio_command_nonce", 0) + 1
+                    )
+                    st.rerun()
+                play_track(track, tracks)
+
+            if is_playing:
+                state = (
+                    '<span class="playing-state"><span class="playing-bars">'
+                    '<i></i><i></i><i></i></span>Tocando</span>'
+                )
+            elif is_paused:
+                state = '<span class="playing-state">Pausada</span>'
+            else:
+                state = ""
+            title_class = (
+                "track-title playing"
+                if is_playing
+                else "track-title paused" if is_paused else "track-title"
+            )
+            columns[1].markdown(
+                f'<div><span class="{title_class}">{safe(track.get("title"))}</span>{state}</div>'
+                f'<div class="muted">{safe(track.get("artist"))}</div>',
+                unsafe_allow_html=True,
+            )
+            columns[2].markdown(
+                f'<div class="muted">{safe(track.get("album") or "Sem álbum")}</div>',
+                unsafe_allow_html=True,
+            )
+            columns[3].caption(duration_label(track.get("duration_seconds")))
+            if columns[4].button(
+                "♥",
+                key=f"favorite_remove_{track_id}",
+                help="Remover dos favoritos",
+                use_container_width=True,
+            ):
+                store.set_favorite("track", track_id, False)
+                st.session_state.favorites.discard(("track", track_id))
+                st.rerun()
+
+
 def render_home() -> None:
     tracks = library_tracks()
     albums = album_groups(tracks)
@@ -1448,6 +1610,12 @@ music_page = st.Page(
     icon=":material/library_music:",
     url_path="musicas",
 )
+favorites_page = st.Page(
+    lambda: render_favorites(store),
+    title="Favoritos",
+    icon=":material/favorite:",
+    url_path="favoritos",
+)
 metrics_page = st.Page(
     lambda: render_metrics(store),
     title="Estatísticas",
@@ -1461,13 +1629,15 @@ settings_page = st.Page(
     url_path="configuracoes",
 )
 navigation = st.navigation(
-    [home_page, music_page, metrics_page, settings_page], position="hidden"
+    [home_page, music_page, favorites_page, metrics_page, settings_page],
+    position="hidden",
 )
 sidebar_header(display_name)
 sidebar_navigation(
     [
         (home_page, "Início", ":material/home:"),
         (music_page, "Músicas", ":material/library_music:"),
+        (favorites_page, "Favoritos", ":material/favorite:"),
         (metrics_page, "Estatísticas", ":material/bar_chart:"),
         (settings_page, "Configurações", ":material/settings:"),
     ]

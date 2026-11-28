@@ -9,7 +9,7 @@ Uma coleção pessoal em Streamlit para organizar, em uma única biblioteca, mú
 - coleção unificada com a origem indicada na página de cada álbum;
 - leitura de título, artista, álbum, número da faixa, disco, ano e gênero;
 - capas ao lado do álbum ou incorporadas no arquivo de áudio;
-- navegação por álbuns, busca, favoritos, fila e player de música;
+- navegação por álbuns, busca, favoritos com reprodução em sequência, fila e player de música;
 - tela inicial com estatísticas e álbuns recentes;
 - painel de audição com minutos por dia e rankings de músicas, artistas e álbuns;
 - página de login com usuário ou e-mail e sessão persistida por cookie;
