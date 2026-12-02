@@ -356,7 +356,7 @@ ALBUM_CARD_COMPONENT = (
 
 st.set_page_config(
     page_title="Acervo",
-    page_icon="◉",
+    page_icon="🔘",
     layout="wide",
     initial_sidebar_state="expanded",
 )
